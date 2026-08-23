@@ -1,3 +1,5 @@
+import uuid
+
 from collections.abc import AsyncGenerator
 
 import pytest
@@ -10,6 +12,8 @@ from app.api.deps import get_publisher
 from app.db.base import Base
 from app.db.session import get_session
 from app.main import app
+
+from app.models.task import Task, TaskStatus
 
 
 class FakePublisher:
@@ -83,3 +87,68 @@ async def test_task_lifecycle_api(client: AsyncClient):
     delete_response = await client.delete(f"/api/v1/tasks/{task_id}")
     assert delete_response.status_code == 200
     assert delete_response.json()["status"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_get_missing_task_returns_404(client: AsyncClient):
+    missing_id = "00000000-0000-0000-0000-000000000000"
+
+    response = await client.get(f"/api/v1/tasks/{missing_id}")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Task not found"}
+
+
+@pytest.mark.asyncio
+async def test_task_list_filter_and_pagination(client: AsyncClient):
+    tasks = [
+        {"title": "low task", "description": "first", "priority": "LOW"},
+        {"title": "high task 1", "description": "second", "priority": "HIGH"},
+        {"title": "high task 2", "description": "third", "priority": "HIGH"},
+    ]
+
+    for task in tasks:
+        response = await client.post("/api/v1/tasks", json=task)
+        assert response.status_code == 201
+
+    response = await client.get(
+        "/api/v1/tasks?priority=HIGH&offset=0&limit=1"
+    )
+
+    assert response.status_code == 200
+
+    result = response.json()
+
+    assert len(result) == 1
+    assert result[0]["priority"] == "HIGH"
+
+
+@pytest.mark.asyncio
+async def test_completed_task_cannot_be_cancelled(
+    client: AsyncClient,
+    session_factory,
+):
+    create_response = await client.post(
+        "/api/v1/tasks",
+        json={
+            "title": "completed task",
+            "description": "cannot be cancelled",
+            "priority": "MEDIUM",
+        },
+    )
+
+    assert create_response.status_code == 201
+
+    task_id = uuid.UUID(create_response.json()["id"])
+
+    async with session_factory() as session:
+        task = await session.get(Task, task_id)
+        task.status = TaskStatus.COMPLETED
+        await session.commit()
+
+    delete_response = await client.delete(f"/api/v1/tasks/{task_id}")
+
+    assert delete_response.status_code == 409
+    assert delete_response.json() == {
+        "detail": "Task can no longer be cancelled"
+    }
